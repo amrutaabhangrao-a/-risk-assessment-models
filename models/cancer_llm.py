@@ -2,6 +2,7 @@
 import pandas as pd
 import numpy as np
 import warnings
+import json
 warnings.filterwarnings('ignore')
 
 from catboost import CatBoostClassifier, Pool
@@ -14,6 +15,15 @@ import os
 
 # Suppress CatBoost widget warnings
 os.environ['CATBOOST_DISABLE_WIDGET'] = '1'
+
+# ── OpenAI client (set OPENAI_API_KEY in your environment) ───────────────────
+try:
+    from openai import OpenAI
+    _openai_client = OpenAI()   # reads OPENAI_API_KEY automatically
+    LLM_AVAILABLE = True
+except Exception:
+    _openai_client = None
+    LLM_AVAILABLE = False
 
 class CancerRiskPredictor:
     """
@@ -609,16 +619,23 @@ class CancerRiskPredictor:
         # Sort features by risk status
         status_order = {'HIGH': 0, 'MODERATE': 1, 'NORMAL': 2, 'UNKNOWN': 3}
         all_features.sort(key=lambda x: status_order.get(x['status'], 4))
-        
+
+        # ── LLM risk factors ─────────────────────────────────────────────────
+        print("  Calling LLM for clinical risk factor analysis...")
+        llm_result = get_llm_risk_factors(patient_data, risk_score, risk_level)
+
         return {
-            'patient_id': patient_id or 'MANUAL_ENTRY',
-            'risk_score': round(float(risk_score), 1),
-            'risk_level': risk_level,
-            'message': message,
-            'all_features': all_features,
-            'recommendation': recommendation,
-            'gender': gender
+            'patient_id':         patient_id or 'MANUAL_ENTRY',
+            'risk_score':         round(float(risk_score), 1),
+            'risk_level':         risk_level,
+            'message':            message,
+            'all_features':       all_features,
+            'recommendation':     recommendation,
+            'gender':             gender,
+            'risk_drivers':       llm_result['risk_drivers'],
+            'protective_factors': llm_result['protective_factors'],
         }
+    
     
     def calculate_fallback_risk(self, patient_data, gender):
         """Calculate risk score using rule-based approach"""
@@ -648,6 +665,124 @@ class CancerRiskPredictor:
         self.categorical_features = data.get('categorical_features', [])
         self.categorical_feature_names = data.get('categorical_feature_names', [])
         return data.get('scorer_version', 0)   # 0 = old model, no version stored
+
+
+def _format_patient_for_llm(patient_data):
+    """Format patient data as a clean text summary for the LLM prompt."""
+    normal_ranges = {
+        'Age': 'years', 'AFP': 'ng/mL (normal <5)', 'CEA': 'ng/mL (normal <3)',
+        'CA-125': 'U/mL (normal <35)', 'CA 19-9': 'U/mL (normal <37)',
+        'CA 15-3': 'U/mL (normal <25)', 'PSA': 'ng/mL (normal <4)',
+        'GGT': 'IU/L (normal <40)', 'AST': 'IU/L (normal <35)',
+        'ALT': 'IU/L (normal <35)', 'ALP': 'IU/L (normal 30-120)',
+        'ALB': 'g/dL (normal 3.5-5.0)', 'GLO': 'g/dL (normal 2.0-3.5)',
+        'Total Protein': 'g/dL (normal 6.0-8.3)', 'Bilirubin': 'mg/dL (normal <1.2)',
+        'HCT': '(normal 0.36-0.48)', 'PLA': '×10³/L (normal 150-450)',
+        'RDW': '% (normal 11.5-14.5)', 'MCH': 'pg (normal 27-33)',
+        'HB': 'g/dL (normal 12-16)', 'CHOL': 'mg/dL (normal <200)',
+        'HDL': 'mg/dL (normal 40-60)', 'LDL': 'mg/dL (normal <100)',
+        'Triglycerides': 'mg/dL (normal <150)', 'CRE': 'mg/dL (normal 0.5-1.1)',
+        'UA': 'mg/dL (normal 2.4-6.0)', 'Urea': 'mg/dL (normal 7-20)',
+        'Sodium': 'mmol/L (normal 135-145)', 'Potassium': 'mmol/L (normal 3.5-5.1)',
+        'Chloride': 'mmol/L (normal 98-107)', 'Calcium': 'mg/dL (normal 8.5-10.2)',
+        'Bicarbonate': 'mmol/L (normal 22-29)', 'Glucose': 'mg/dL (normal 70-100)',
+        'HBV': '(Reactive/Non-reactive)', 'EBV': '(Reactive/Non-reactive)',
+        'Has_Cancer_Family_History': '(1=Yes, 0=No)',
+    }
+    lines = []
+    skip = {'Gender', 'Patient_ID', 'Cancer'}
+    for k, v in patient_data.items():
+        if k in skip or v is None:
+            continue
+        try:
+            if pd.isna(v):
+                continue
+        except Exception:
+            pass
+        unit = normal_ranges.get(k, '')
+        lines.append(f"  {k}: {v} {unit}".strip())
+    return "\n".join(lines)
+
+
+def get_llm_risk_factors(patient_data, risk_score, risk_level):
+    """
+    Call GPT-4o-mini to identify cancer risk drivers and protective factors
+    using oncology clinical guidelines (NCCN / ESMO / WHO).
+
+    Returns dict with keys:
+        risk_drivers      — list of {name, value, condition}
+        protective_factors — list of {name, value, condition}
+
+    Falls back to empty lists if LLM is unavailable or call fails.
+    """
+    if not LLM_AVAILABLE or _openai_client is None:
+        return {"risk_drivers": [], "protective_factors": []}
+
+    patient_summary = _format_patient_for_llm(patient_data)
+
+    prompt = f"""
+You are an oncology clinical assistant.
+
+Your task is to identify cancer risk drivers and protective factors
+based on NCCN / ESMO / WHO oncology clinical guidelines.
+
+Only use the patient values provided. Do NOT invent or assume data.
+Only flag a feature as a risk driver if its value is clearly outside
+the normal range stated in the data. Only flag a feature as protective
+if its value is clearly within or better than normal.
+
+-----------------------------
+Patient Data
+-----------------------------
+{patient_summary}
+
+-----------------------------
+Model Prediction
+-----------------------------
+Risk Level : {risk_level}
+Risk Score : {risk_score:.1f}%
+
+-----------------------------
+Instructions
+-----------------------------
+
+Return ONLY valid JSON in this exact format, no extra text, no markdown:
+
+{{
+  "risk_drivers": [
+    {{"name": "", "value": "", "condition": ""}}
+  ],
+  "protective_factors": [
+    {{"name": "", "value": "", "condition": ""}}
+  ]
+}}
+
+- "name"      : feature name (e.g. AFP, GGT, PSA)
+- "value"     : the actual patient value with unit (e.g. "24.6 ng/mL")
+- "condition" : one short clinical sentence explaining why this is a risk or protective factor
+- List risk drivers first by severity (highest risk first)
+- Include at most 6 risk drivers and at most 4 protective factors
+- Do not include features with missing/NaN values
+"""
+
+    try:
+        response = _openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0,
+            top_p=1
+        )
+        text = response.choices[0].message.content.strip()
+        text = text.replace("```json", "").replace("```", "").strip()
+        result = json.loads(text)
+    except Exception as e:
+        print(f"  [LLM] Warning: {e}")
+        result = {}
+
+    return {
+        "risk_drivers":       result.get("risk_drivers", []),
+        "protective_factors": result.get("protective_factors", [])
+    }
 
 
 def train_with_real_data(predictor, csv_file):
@@ -724,352 +859,115 @@ def train_with_real_data(predictor, csv_file):
 
 
 def interactive_prediction(predictor):
-    """Interactive interface for risk prediction"""
-    print("\n" + "="*60)
-    print("CANCER RISK PREDICTION SYSTEM")
-    print("="*60)
-    print(f"Total patients in database: {len(predictor.patient_database)}")
-    print(f"\n📊 Risk Scale (0-100%):")
-    print(f"   • LOW RISK: 0-30%")
-    print(f"   • MODERATE RISK: 30-65%")
-    print(f"   • HIGH RISK: 65-100%")
-    print(f"\nThe system uses ALL {len(predictor.all_features)} features for prediction")
-    
-    while True:
-        print("\nOptions:")
-        print("1. Enter Patient ID (from database)")
-        print("2. Enter New Patient Data Manually (any patient)")
-        print("3. Show sample patient IDs")
-        print("4. Exit")
-        
+    """Directly enter patient data manually — no menu"""
+
+    def get_float(prompt):
+        val = input(prompt).strip()
+        if not val:
+            return None
         try:
-            choice = input("\nSelect option (1-4): ").strip()
-            
-            if choice == '1':
-                patient_id = input("Enter Patient ID: ").strip()
-                
-                found_patient = None
-                found_id = None
-                
-                if patient_id in predictor.patient_database:
-                    found_patient = predictor.patient_database[patient_id]
-                    found_id = patient_id
-                else:
-                    for pid in predictor.patient_database.keys():
-                        if str(pid).lower() == patient_id.lower():
-                            found_patient = predictor.patient_database[pid]
-                            found_id = pid
-                            break
-                
-                if found_patient:
-                    print(f"\nPatient {found_id} found. Analyzing...")
-                    result = predictor.predict_risk(found_patient, found_id)
-                    display_results(result)
-                else:
-                    print(f"\nPatient ID {patient_id} not found in database.")
-                
-            elif choice == '2':
-                print("\n" + "="*60)
-                print("ENTER NEW PATIENT DATA")
-                print("="*60)
-                print("(Press Enter to skip any field)")
-                
-                gender = input("\nGender (male/female/unknown): ").strip().lower()
-                if gender not in ['male', 'female', 'unknown']:
-                    gender = 'unknown'
-                
-                patient_data = {'Gender': gender}
-                
-                print("\n SECTION 1: ESSENTIAL INFORMATION")
-                print("-" * 40)
-                
-                age_input = input("Age (years): ").strip()
-                if age_input:
-                    try:
-                        patient_data['Age'] = float(age_input)
-                    except:
-                        print("  Invalid age, skipping...")
-                
-                afp_input = input("AFP (ng/mL) - normal <5: ").strip()
-                if afp_input:
-                    try:
-                        patient_data['AFP'] = float(afp_input)
-                    except:
-                        print("  Invalid AFP, skipping...")
-                
-                cea_input = input("CEA (ng/mL) - normal <3: ").strip()
-                if cea_input:
-                    try:
-                        patient_data['CEA'] = float(cea_input)
-                    except:
-                        print("  Invalid CEA, skipping...")
-                
-                print("\n SECTION 2: TUMOR MARKERS")
-                print("-" * 40)
-                
-                ca125_input = input("CA-125 (U/mL) - normal <35: ").strip()
-                if ca125_input:
-                    try:
-                        patient_data['CA-125'] = float(ca125_input)
-                    except:
-                        print("  Invalid CA-125, skipping...")
-                
-                ca199_input = input("CA 19-9 (U/mL) - normal <37: ").strip()
-                if ca199_input:
-                    try:
-                        patient_data['CA 19-9'] = float(ca199_input)
-                    except:
-                        print("  Invalid CA 19-9, skipping...")
-                
-                ca153_input = input("CA 15-3 (U/mL) - normal <25: ").strip()
-                if ca153_input:
-                    try:
-                        patient_data['CA 15-3'] = float(ca153_input)
-                    except:
-                        print("  Invalid CA 15-3, skipping...")
-                
-                if gender == 'male':
-                    psa_input = input("PSA (ng/mL) - normal <4: ").strip()
-                    if psa_input:
-                        try:
-                            patient_data['PSA'] = float(psa_input)
-                        except:
-                            print("  Invalid PSA, skipping...")
-                
-                print("\n SECTION 3: LIVER FUNCTION TESTS")
-                print("-" * 40)
-                
-                ggt_input = input("GGT (IU/L) - normal <40: ").strip()
-                if ggt_input:
-                    try:
-                        patient_data['GGT'] = float(ggt_input)
-                    except:
-                        print("  Invalid GGT, skipping...")
-                
-                ast_input = input("AST (IU/L) - normal <35: ").strip()
-                if ast_input:
-                    try:
-                        patient_data['AST'] = float(ast_input)
-                    except:
-                        print("  Invalid AST, skipping...")
-                
-                alt_input = input("ALT (IU/L) - normal <35: ").strip()
-                if alt_input:
-                    try:
-                        patient_data['ALT'] = float(alt_input)
-                    except:
-                        print("  Invalid ALT, skipping...")
-                
-                alp_input = input("ALP (IU/L) - normal 30-120: ").strip()
-                if alp_input:
-                    try:
-                        patient_data['ALP'] = float(alp_input)
-                    except:
-                        print("  Invalid ALP, skipping...")
-                
-                alb_input = input("Albumin (g/L) - normal 35-50: ").strip()
-                if alb_input:
-                    try:
-                        patient_data['ALB'] = float(alb_input)
-                    except:
-                        print("  Invalid Albumin, skipping...")
-                
-                glo_input = input("Globulin (g/L) - normal 20-35: ").strip()
-                if glo_input:
-                    try:
-                        patient_data['GLO'] = float(glo_input)
-                    except:
-                        print("  Invalid Globulin, skipping...")
-                
-                tp_input = input("Total Protein (g/L) - normal 60-83: ").strip()
-                if tp_input:
-                    try:
-                        patient_data['Total Protein'] = float(tp_input)
-                    except:
-                        print("  Invalid Total Protein, skipping...")
-                
-                bili_input = input("Bilirubin (mg/dL) - normal <1.2: ").strip()
-                if bili_input:
-                    try:
-                        patient_data['Bilirubin'] = float(bili_input)
-                    except:
-                        print("  Invalid Bilirubin, skipping...")
-                
-                print("\n SECTION 4: COMPLETE BLOOD COUNT")
-                print("-" * 40)
-                
-                hct_input = input("HCT (%) - normal 36-48: ").strip()
-                if hct_input:
-                    try:
-                        patient_data['HCT'] = float(hct_input)
-                    except:
-                        print("  Invalid HCT, skipping...")
-                
-                pla_input = input("Platelets (10³/L) - normal 150-450: ").strip()
-                if pla_input:
-                    try:
-                        patient_data['PLA'] = float(pla_input)
-                    except:
-                        print("  Invalid Platelets, skipping...")
-                
-                rdw_input = input("RDW (%) - normal 11.5-14.5: ").strip()
-                if rdw_input:
-                    try:
-                        patient_data['RDW'] = float(rdw_input)
-                    except:
-                        print("  Invalid RDW, skipping...")
-                
-                mch_input = input("MCH (pg) - normal 27-33: ").strip()
-                if mch_input:
-                    try:
-                        patient_data['MCH'] = float(mch_input)
-                    except:
-                        print("  Invalid MCH, skipping...")
-                
-                hb_input = input("Hemoglobin (g/dL) - normal 12-16: ").strip()
-                if hb_input:
-                    try:
-                        patient_data['HB'] = float(hb_input)
-                    except:
-                        print("  Invalid Hemoglobin, skipping...")
-                
-                print("\n SECTION 5: LIPID PROFILE")
-                print("-" * 40)
-                
-                chol_input = input("Total Cholesterol (mg/dL) - normal <200: ").strip()
-                if chol_input:
-                    try:
-                        patient_data['CHOL'] = float(chol_input)
-                    except:
-                        print("  Invalid Cholesterol, skipping...")
-                
-                hdl_input = input("HDL (mg/dL) - normal 40-60: ").strip()
-                if hdl_input:
-                    try:
-                        patient_data['HDL'] = float(hdl_input)
-                    except:
-                        print("  Invalid HDL, skipping...")
-                
-                ldl_input = input("LDL (mg/dL) - normal <100: ").strip()
-                if ldl_input:
-                    try:
-                        patient_data['LDL'] = float(ldl_input)
-                    except:
-                        print("  Invalid LDL, skipping...")
-                
-                trig_input = input("Triglycerides (mg/dL) - normal <150: ").strip()
-                if trig_input:
-                    try:
-                        patient_data['Triglycerides'] = float(trig_input)
-                    except:
-                        print("  Invalid Triglycerides, skipping...")
-                
-                print("\n SECTION 6: RENAL FUNCTION")
-                print("-" * 40)
-                
-                cre_input = input("Creatinine (mg/dL) - normal 0.5-1.1: ").strip()
-                if cre_input:
-                    try:
-                        patient_data['CRE'] = float(cre_input)
-                    except:
-                        print("  Invalid Creatinine, skipping...")
-                
-                ua_input = input("Uric Acid (mg/dL) - normal 2.4-6.0: ").strip()
-                if ua_input:
-                    try:
-                        patient_data['UA'] = float(ua_input)
-                    except:
-                        print("  Invalid Uric Acid, skipping...")
-                
-                urea_input = input("Urea (mg/dL) - normal 7-20: ").strip()
-                if urea_input:
-                    try:
-                        patient_data['Urea'] = float(urea_input)
-                    except:
-                        print("  Invalid Urea, skipping...")
-                
-                print("\n SECTION 7: ELECTROLYTES")
-                print("-" * 40)
-                
-                na_input = input("Sodium (mmol/L) - normal 135-145: ").strip()
-                if na_input:
-                    try:
-                        patient_data['Sodium'] = float(na_input)
-                    except:
-                        print("  Invalid Sodium, skipping...")
-                
-                k_input = input("Potassium (mmol/L) - normal 3.5-5.1: ").strip()
-                if k_input:
-                    try:
-                        patient_data['Potassium'] = float(k_input)
-                    except:
-                        print("  Invalid Potassium, skipping...")
-                
-                cl_input = input("Chloride (mmol/L) - normal 98-107: ").strip()
-                if cl_input:
-                    try:
-                        patient_data['Chloride'] = float(cl_input)
-                    except:
-                        print("  Invalid Chloride, skipping...")
-                
-                ca_input = input("Calcium (mg/dL) - normal 8.5-10.2: ").strip()
-                if ca_input:
-                    try:
-                        patient_data['Calcium'] = float(ca_input)
-                    except:
-                        print("  Invalid Calcium, skipping...")
-                
-                bicarb_input = input("Bicarbonate (mmol/L) - normal 22-29: ").strip()
-                if bicarb_input:
-                    try:
-                        patient_data['Bicarbonate'] = float(bicarb_input)
-                    except:
-                        print("  Invalid Bicarbonate, skipping...")
-                
-                print("\n SECTION 8: METABOLIC")
-                print("-" * 40)
-                
-                glucose_input = input("Glucose (mg/dL) - normal 70-100: ").strip()
-                if glucose_input:
-                    try:
-                        patient_data['Glucose'] = float(glucose_input)
-                    except:
-                        print("  Invalid Glucose, skipping...")
-                
-                print("\n SECTION 9: INFECTIOUS/VIRAL MARKERS")
-                print("-" * 40)
-                
-                hbv_input = input("HBV (reactive/non-reactive): ").strip().lower()
-                if hbv_input:
-                    patient_data['HBV'] = '1' if hbv_input in ['reactive', 'positive', '1', 'true'] else '0'
-                
-                ebv_input = input("EBV (reactive/non-reactive): ").strip().lower()
-                if ebv_input:
-                    patient_data['EBV'] = '1' if ebv_input in ['reactive', 'positive', '1', 'true'] else '0'
-                
-                fh_input = input("Family History of Cancer (yes/no): ").strip().lower()
-                if fh_input:
-                    patient_data['Has_Cancer_Family_History'] = '1' if fh_input in ['yes', 'y', '1', 'true'] else '0'
-                
-                print("\n" + "="*60)
-                print("Analyzing patient data...")
-                print("="*60)
-                
-                result = predictor.predict_risk(patient_data)
-                display_results(result)
-                
-            elif choice == '3':
-                print("\nSample Patient IDs (first 10):")
-                sample_ids = list(predictor.patient_database.keys())[:10]
-                for i, pid in enumerate(sample_ids, 1):
-                    print(f"  {i}. {pid}")
-                    
-            elif choice == '4':
+            return float(val)
+        except ValueError:
+            print("  Invalid value, skipping...")
+            return None
+
+    while True:
+        try:
+            print("\n" + "="*60)
+            print("CANCER RISK PREDICTION SYSTEM")
+            print("(Press Enter to skip any field)")
+            print("="*60)
+
+            gender = input("\nGender (male/female/unknown): ").strip().lower()
+            if gender not in ['male', 'female', 'unknown']:
+                gender = 'unknown'
+
+            patient_data = {'Gender': gender}
+
+            print("\n SECTION 1: ESSENTIAL INFORMATION")
+            print("-" * 40)
+            v = get_float("Age (years): ");                         patient_data['Age'] = v if v is not None else patient_data.get('Age')
+            v = get_float("AFP (ng/mL) - normal <5: ");             patient_data['AFP'] = v if v is not None else patient_data.get('AFP')
+            v = get_float("CEA (ng/mL) - normal <3: ");             patient_data['CEA'] = v if v is not None else patient_data.get('CEA')
+
+            print("\n SECTION 2: TUMOR MARKERS")
+            print("-" * 40)
+            v = get_float("CA-125 (U/mL) - normal <35: ");          patient_data['CA-125'] = v if v is not None else patient_data.get('CA-125')
+            v = get_float("CA 19-9 (U/mL) - normal <37: ");         patient_data['CA 19-9'] = v if v is not None else patient_data.get('CA 19-9')
+            v = get_float("CA 15-3 (U/mL) - normal <25: ");         patient_data['CA 15-3'] = v if v is not None else patient_data.get('CA 15-3')
+            if gender == 'male':
+                v = get_float("PSA (ng/mL) - normal <4: ");         patient_data['PSA'] = v if v is not None else patient_data.get('PSA')
+
+            print("\n SECTION 3: LIVER FUNCTION TESTS")
+            print("-" * 40)
+            v = get_float("GGT (IU/L) - normal <40: ");             patient_data['GGT'] = v if v is not None else patient_data.get('GGT')
+            v = get_float("AST (IU/L) - normal <35: ");             patient_data['AST'] = v if v is not None else patient_data.get('AST')
+            v = get_float("ALT (IU/L) - normal <35: ");             patient_data['ALT'] = v if v is not None else patient_data.get('ALT')
+            v = get_float("ALP (IU/L) - normal 30-120: ");          patient_data['ALP'] = v if v is not None else patient_data.get('ALP')
+            v = get_float("Albumin (g/dL) - normal 3.5-5.0: ");     patient_data['ALB'] = v if v is not None else patient_data.get('ALB')
+            v = get_float("Globulin (g/dL) - normal 2.0-3.5: ");    patient_data['GLO'] = v if v is not None else patient_data.get('GLO')
+            v = get_float("Total Protein (g/dL) - normal 6.0-8.3: "); patient_data['Total Protein'] = v if v is not None else patient_data.get('Total Protein')
+            v = get_float("Bilirubin (mg/dL) - normal <1.2: ");     patient_data['Bilirubin'] = v if v is not None else patient_data.get('Bilirubin')
+
+            print("\n SECTION 4: COMPLETE BLOOD COUNT")
+            print("-" * 40)
+            v = get_float("HCT (%) - normal 0.36-0.48: ");          patient_data['HCT'] = v if v is not None else patient_data.get('HCT')
+            v = get_float("Platelets (10³/L) - normal 150-450: ");  patient_data['PLA'] = v if v is not None else patient_data.get('PLA')
+            v = get_float("RDW (%) - normal 11.5-14.5: ");          patient_data['RDW'] = v if v is not None else patient_data.get('RDW')
+            v = get_float("MCH (pg) - normal 27-33: ");             patient_data['MCH'] = v if v is not None else patient_data.get('MCH')
+            v = get_float("Hemoglobin (g/dL) - normal 12-16: ");    patient_data['HB'] = v if v is not None else patient_data.get('HB')
+
+            print("\n SECTION 5: LIPID PROFILE")
+            print("-" * 40)
+            v = get_float("Total Cholesterol (mg/dL) - normal <200: "); patient_data['CHOL'] = v if v is not None else patient_data.get('CHOL')
+            v = get_float("HDL (mg/dL) - normal 40-60: ");          patient_data['HDL'] = v if v is not None else patient_data.get('HDL')
+            v = get_float("LDL (mg/dL) - normal <100: ");           patient_data['LDL'] = v if v is not None else patient_data.get('LDL')
+            v = get_float("Triglycerides (mg/dL) - normal <150: "); patient_data['Triglycerides'] = v if v is not None else patient_data.get('Triglycerides')
+
+            print("\n SECTION 6: RENAL FUNCTION")
+            print("-" * 40)
+            v = get_float("Creatinine (mg/dL) - normal 0.5-1.1: "); patient_data['CRE'] = v if v is not None else patient_data.get('CRE')
+            v = get_float("Uric Acid (mg/dL) - normal 2.4-6.0: ");  patient_data['UA'] = v if v is not None else patient_data.get('UA')
+            v = get_float("Urea (mg/dL) - normal 7-20: ");          patient_data['Urea'] = v if v is not None else patient_data.get('Urea')
+
+            print("\n SECTION 7: ELECTROLYTES")
+            print("-" * 40)
+            v = get_float("Sodium (mmol/L) - normal 135-145: ");     patient_data['Sodium'] = v if v is not None else patient_data.get('Sodium')
+            v = get_float("Potassium (mmol/L) - normal 3.5-5.1: "); patient_data['Potassium'] = v if v is not None else patient_data.get('Potassium')
+            v = get_float("Chloride (mmol/L) - normal 98-107: ");    patient_data['Chloride'] = v if v is not None else patient_data.get('Chloride')
+            v = get_float("Calcium (mg/dL) - normal 8.5-10.2: ");   patient_data['Calcium'] = v if v is not None else patient_data.get('Calcium')
+            v = get_float("Bicarbonate (mmol/L) - normal 22-29: "); patient_data['Bicarbonate'] = v if v is not None else patient_data.get('Bicarbonate')
+
+            print("\n SECTION 8: METABOLIC")
+            print("-" * 40)
+            v = get_float("Glucose (mg/dL) - normal 70-100: ");      patient_data['Glucose'] = v if v is not None else patient_data.get('Glucose')
+
+            print("\n SECTION 9: INFECTIOUS / VIRAL MARKERS")
+            print("-" * 40)
+            hbv_input = input("HBV (reactive/non-reactive): ").strip().lower()
+            if hbv_input:
+                patient_data['HBV'] = '1' if hbv_input in ['reactive', 'positive', '1', 'true'] else '0'
+
+            ebv_input = input("EBV (reactive/non-reactive): ").strip().lower()
+            if ebv_input:
+                patient_data['EBV'] = '1' if ebv_input in ['reactive', 'positive', '1', 'true'] else '0'
+
+            fh_input = input("Family History of Cancer (yes/no): ").strip().lower()
+            if fh_input:
+                patient_data['Has_Cancer_Family_History'] = '1' if fh_input in ['yes', 'y', '1', 'true'] else '0'
+
+            # Remove keys whose value is still None (unentered fields)
+            patient_data = {k: v for k, v in patient_data.items() if v is not None}
+
+            print("\nAnalyzing patient data...")
+            result = predictor.predict_risk(patient_data)
+            display_results(result)
+
+            again = input("\nAssess another patient? (yes/no): ").strip().lower()
+            if again not in ['yes', 'y']:
                 print("\nExiting...")
                 break
-            else:
-                print("Invalid option. Please enter 1, 2, 3, or 4.")
-                
+
         except KeyboardInterrupt:
             print("\n\nExiting...")
             break
@@ -1079,67 +977,61 @@ def interactive_prediction(predictor):
 
 
 def display_results(result):
-    """Display prediction results"""
+    """Display prediction results — patient data, risk classification, and LLM risk factors."""
     print("\n" + "="*70)
-    print("RISK ASSESSMENT RESULTS")
+    print("CANCER RISK ASSESSMENT RESULTS")
     print("="*70)
-    
-    print(f"Patient ID: {result['patient_id']}")
-    print(f"Gender: {result.get('gender', 'Not specified')}")
-    
+
+    print(f"\nPatient ID : {result['patient_id']}")
+    print(f"Gender     : {result.get('gender', 'Not specified')}")
+
+    print("\n" + "-"*70)
+    print("PATIENT DATA ENTERED:")
+    print("-"*70)
+    if result.get('all_features'):
+        for f in result['all_features']:
+            val = f['value'] if f['value'] not in [None, '', 'NaN'] else 'Not provided'
+            print(f"  {f['feature']:<30s}: {val}")
+
+    print("\n" + "-"*70)
     if result['risk_score'] is None:
-        print(f"\nStatus: {result['risk_level']}")
-        print(f"Message: {result['message']}")
+        print(f"Status  : {result['risk_level']}")
+        print(f"Message : {result['message']}")
     else:
-        print(f"\n📊 Risk Score: {result['risk_score']}%")
-        print(f"🏷️ Risk Level: {result['risk_level']}")
-        
-        if result['risk_score'] < 30:
-            print(f"   (LOW RISK: 0-30%)")
-        elif result['risk_score'] < 65:
-            print(f"   (MODERATE RISK: 30-65%)")
+        score = result['risk_score']
+        level = result['risk_level']
+
+        if score < 30:
+            icon = "🟢"; label = "LOW RISK (0–29%)"
+        elif score < 65:
+            icon = "🟡"; label = "MODERATE RISK (30–64%)"
         else:
-            print(f"   (HIGH RISK: 65-100%)")
-        
-        if result['all_features']:
+            icon = "🔴"; label = "HIGH RISK (65–100%)"
+
+        print(f"Risk Score : {score}%")
+        print(f"Risk Level : {icon}  {label}")
+        print(f"\n💡 Recommendation: {result['recommendation']}")
+
+        # ── LLM Risk Drivers ─────────────────────────────────────────────────
+        drivers    = result.get('risk_drivers', [])
+        protective = result.get('protective_factors', [])
+
+        if drivers:
             print("\n" + "-"*70)
-            print("ALL AVAILABLE FEATURES STATUS:")
+            print("🔴 RISK DRIVERS (LLM Clinical Analysis):")
             print("-"*70)
-            
-            high_risk = []
-            moderate_risk = []
-            normal = []
-            
-            for f in result['all_features']:
-                if f['status'] == 'HIGH':
-                    high_risk.append(f)
-                elif f['status'] == 'MODERATE':
-                    moderate_risk.append(f)
-                else:
-                    normal.append(f)
-            
-            if high_risk:
-                print("\n🔴 HIGH RISK FEATURES:")
-                for f in high_risk:
-                    print(f"  • {f['feature']}: {f['value']}")
-                    print(f"    {f['description']}")
-            
-            if moderate_risk:
-                print("\n🟡 MODERATE RISK FEATURES:")
-                for f in moderate_risk:
-                    print(f"  • {f['feature']}: {f['value']}")
-                    print(f"    {f['description']}")
-            
-            if normal:
-                print("\n🟢 NORMAL FEATURES:")
-                for f in normal[:10]:
-                    print(f"  • {f['feature']}: {f['value']} - {f['description']}")
-                if len(normal) > 10:
-                    print(f"  ... and {len(normal) - 10} more normal features")
-        
-        print("\n" + "-"*70)
-        print(f"💡 Recommendation: {result['recommendation']}")
-    
+            for d in drivers:
+                print(f"  • {d.get('name',''):<20s}  {d.get('value',''):<18s}  {d.get('condition','')}")
+        else:
+            print("\n  [LLM] No risk drivers returned (API key not set or no significant findings)")
+
+        if protective:
+            print("\n" + "-"*70)
+            print("🟢 PROTECTIVE FACTORS:")
+            print("-"*70)
+            for p in protective:
+                print(f"  • {p.get('name',''):<20s}  {p.get('value',''):<18s}  {p.get('condition','')}")
+
     print("="*70)
 
 
@@ -1167,7 +1059,7 @@ def main():
     print("="*60)
 
     predictor  = CancerRiskPredictor()
-    csv_file   = "cancer_features_patientid.csv"
+    csv_file   = "cancer_features_final.csv"
     model_file = "cancer_risk_model.pkl"
 
     # ── Step 1: load patient database ────────────────────────────────────────
